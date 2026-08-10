@@ -1,0 +1,313 @@
+===== REMAINING DATASET OUTPUT =====
+
+        image = tiff.imread(image_path)
+        mask = tiff.imread(mask_path)
+
+        if image.ndim != 3:
+            raise ValueError(
+                f"Expected a three-dimensional image, "
+                f"but received shape {image.shape} for "
+                f"{filename}."
+            )
+
+        if image.shape[2] != 4:
+            raise ValueError(
+                f"Expected four RGBI channels, "
+                f"but received shape {image.shape} for "
+                f"{filename}."
+            )
+
+        if mask.ndim == 3:
+            mask = mask[..., 0]
+
+        if mask.ndim != 2:
+            raise ValueError(
+                f"Expected a two-dimensional mask, "
+                f"but received shape {mask.shape} for "
+                f"{mask_filename}."
+            )
+
+        if image.shape[:2] != mask.shape:
+            raise ValueError(
+                f"Image and mask dimensions do not match: "
+                f"image={image.shape[:2]}, "
+                f"mask={mask.shape}, "
+                f"filename={filename}."
+            )
+
+        image = scale_image_to_float32(image)
+
+        # Convert all non-zero mask pixels to one.
+        mask = (mask > 0).astype(np.float32)
+
+        if self.transform is not None:
+            transformed = self.transform(
+                image=image,
+                mask=mask,
+            )
+
+            image = transformed["image"]
+            mask = transformed["mask"]
+        else:
+            image = torch.from_numpy(
+                np.transpose(image, (2, 0, 1))
+            )
+
+            mask = torch.from_numpy(mask)
+
+        image = image.float()
+        mask = mask.float()
+
+        if mask.ndim == 2:
+            mask = mask.unsqueeze(0)
+
+        target = torch.tensor(
+            float(row["target"]),
+            dtype=torch.float32,
+        )
+
+        return {
+            "image": image,
+            "mask": mask,
+            "target": target,
+            "filename": filename,
+        }
+===== EXISTING EVALUATION FUNCTION =====
+    0.30,
+    0.35,
+    0.40,
+    0.45,
+    0.50,
+    0.55,
+    0.60,
+    0.65,
+    0.70,
+    0.75,
+    0.80,
+    0.85,
+    0.90,
+    0.95,
+]
+
+
+def create_metric_storage() -> dict:
+    storage = {}
+
+    for threshold in THRESHOLDS:
+        storage[threshold] = {
+            "tp": 0,
+            "fp": 0,
+            "tn": 0,
+            "fn": 0,
+            "intersection": 0,
+            "union": 0,
+        }
+
+    return storage
+
+
+@torch.inference_mode()
+def evaluate_thresholds(
+    model,
+    loader,
+    device,
+) -> list[dict]:
+    model.eval()
+
+    metric_storage = create_metric_storage()
+
+    progress_bar = tqdm(
+        loader,
+        desc="Threshold search",
+    )
+
+    for batch in progress_bar:
+        images = batch["image"].to(
+            device,
+            non_blocking=True,
+        )
+
+        masks = batch["mask"].to(
+            device,
+            non_blocking=True,
+        )
+
+        with torch.autocast(
+            device_type="cuda",
+            dtype=torch.float16,
+        ):
+            logits = model(images)
+
+        probabilities = torch.sigmoid(logits)
+
+        gold_masks = masks > 0.5
+
+        gold_presence = (
+            gold_masks
+            .flatten(start_dim=1)
+            .any(dim=1)
+        )
+
+        for threshold in THRESHOLDS:
+            predicted_masks = (
+                probabilities >= threshold
+            )
+
+            predicted_presence = (
+                predicted_masks
+                .flatten(start_dim=1)
+                .any(dim=1)
+            )
+
+            metrics = metric_storage[threshold]
+
+            metrics["tp"] += int(
+                (
+                    predicted_presence
+                    & gold_presence
+                ).sum().item()
+            )
+
+            metrics["fp"] += int(
+                (
+                    predicted_presence
+                    & ~gold_presence
+                ).sum().item()
+            )
+
+            metrics["tn"] += int(
+                (
+                    ~predicted_presence
+                    & ~gold_presence
+                ).sum().item()
+            )
+
+            metrics["fn"] += int(
+                (
+                    ~predicted_presence
+                    & gold_presence
+                ).sum().item()
+            )
+
+            # Match the organiser's IoU calculation:
+            # evaluate shape only on images with a gold pool mask.
+            positive_indices = gold_presence
+
+            if positive_indices.any():
+                positive_predictions = (
+                    predicted_masks[positive_indices]
+                )
+
+                positive_gold = (
+                    gold_masks[positive_indices]
+                )
+
+                intersection = (
+                    positive_predictions
+                    & positive_gold
+                ).sum().item()
+
+                union = (
+                    positive_predictions
+                    | positive_gold
+                ).sum().item()
+
+                metrics["intersection"] += int(
+                    intersection
+                )
+
+                metrics["union"] += int(union)
+
+    results = []
+
+    for threshold in THRESHOLDS:
+        metrics = metric_storage[threshold]
+
+        tp = metrics["tp"]
+        fp = metrics["fp"]
+        tn = metrics["tn"]
+        fn = metrics["fn"]
+
+        precision = (
+            tp / (tp + fp)
+            if (tp + fp) > 0
+            else 0.0
+        )
+
+        recall = (
+            tp / (tp + fn)
+            if (tp + fn) > 0
+            else 0.0
+        )
+
+        f1 = (
+            2.0 * precision * recall
+            / (precision + recall)
+            if (precision + recall) > 0
+            else 0.0
+        )
+
+        accuracy = (
+            (tp + tn)
+            / (tp + fp + tn + fn)
+        )
+
+        iou = (
+            metrics["intersection"]
+            / metrics["union"]
+            if metrics["union"] > 0
+            else 0.0
+        )
+
+        results.append(
+            {
+                "threshold": threshold,
+                "iou": iou,
+                "f1": f1,
+                "precision": precision,
+                "recall": recall,
+                "accuracy": accuracy,
+                "tp": tp,
+                "fp": fp,
+                "tn": tn,
+                "fn": fn,
+                "intersection_pixels": (
+                    metrics["intersection"]
+                ),
+                "union_pixels": metrics["union"],
+            }
+        )
+
+    return results
+
+
+def main() -> None:
+    print("=" * 70)
+    print("TUNING SEGMENTATION THRESHOLD")
+    print("=" * 70)
+
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "CUDA is not available."
+        )
+
+    if not CHECKPOINT_PATH.exists():
+        raise FileNotFoundError(
+            f"Checkpoint not found: {CHECKPOINT_PATH}"
+
+===== MODEL CONSTRUCTOR =====
+import torch.nn as nn
+import segmentation_models_pytorch as smp
+
+
+def create_unet() -> nn.Module:
+    model = smp.Unet(
+        encoder_name="resnet34",
+        encoder_weights="imagenet",
+        in_channels=4,
+        classes=1,
+        activation=None,
+    )
+
+    return model
+

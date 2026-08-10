@@ -1,0 +1,16 @@
+numpy
+pandas
+pillow
+tifffile
+imagecodecs
+opencv-python-headless
+PyQt5
+matplotlib
+scipy
+scikit-image
+scikit-learn
+albumentations
+tqdm
+PyYAML
+psutil
+pytest
